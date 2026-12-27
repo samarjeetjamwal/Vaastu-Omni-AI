@@ -1,0 +1,6 @@
+{
+  "name": "VAASTU OMNI: Spatial Intelligence Engine",
+  "description": "Classical Vaastu Shastra, modern architectural science, and zero-demolition spatial remedies through a luxury consultation workspace with an interactive 16-zone compass and floor-plan inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

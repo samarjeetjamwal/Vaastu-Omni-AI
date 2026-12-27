@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build artifacts
+dist/
+build/
+.wrangler/
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+
+# Playwright verification artifacts
+.playwright-cli/
