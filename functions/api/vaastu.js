@@ -1,9 +1,12 @@
 /**
  * Cloudflare Pages Function — POST /api/vaastu
  *
+ * Uses the Google Gemini Interactions REST API (`v1beta/interactions`) with
+ * `gemini-helium`, matching the local Express backend (`server.ts`).
+ *
  * Security:
  * - Reads `env.GEMINI_API_KEY` exclusively from Cloudflare Pages Environment Variables.
- * - Zero API keys are ever shipped to the client bundle or GitHub.
+ * - Never exposes or echoes the API key in responses or logs.
  * - Validates input length, MIME type, and payload size before forwarding.
  */
 
@@ -17,7 +20,7 @@ Your voice is calm, authoritative, empowering, globally accessible, and complete
 2. Modern Environmental Science (adjusted strictly for Northern vs. Southern Hemisphere solar path)
 3. Zero-Demolition Practical Remedies (prioritized for the user's constraint level)
 
-Return strictly valid JSON matching the requested schema.`;
+Be concise, crisp, and authoritative so every field is thorough yet scannable. Return strictly valid JSON matching the requested schema.`;
 
 function buildResponseSchema(includeDebate, includeFloorPlan) {
   const properties = {
@@ -126,6 +129,50 @@ function buildResponseSchema(includeDebate, includeFloorPlan) {
   return { type: 'object', properties, required };
 }
 
+function cleanApiKey(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/^['"]|['"]$/g, '').trim();
+}
+
+function extractErrorDetail(errText) {
+  try {
+    const parsed = JSON.parse(errText);
+    const msg = parsed?.error?.message || parsed?.message || '';
+    if (typeof msg === 'string' && msg.trim()) {
+      return msg.trim().slice(0, 240);
+    }
+  } catch {
+    // Non-JSON upstream error body
+  }
+  return errText.replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
+function extractOutputText(payload) {
+  if (typeof payload?.output_text === 'string' && payload.output_text.trim()) {
+    return payload.output_text.trim();
+  }
+  if (Array.isArray(payload?.steps)) {
+    const chunks = [];
+    for (const step of payload.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (block?.type === 'text' && typeof block.text === 'string') {
+            chunks.push(block.text);
+          }
+        }
+      }
+    }
+    const joined = chunks.join('').trim();
+    if (joined) return joined;
+  }
+  // Fallback for generateContent-style payloads
+  const candidateText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (typeof candidateText === 'string' && candidateText.trim()) {
+    return candidateText.trim();
+  }
+  return '';
+}
+
 function corsHeaders(request) {
   const origin = request.headers.get('Origin') || '';
   return {
@@ -145,7 +192,7 @@ export async function onRequestPost(context) {
   const headers = corsHeaders(context.request);
 
   try {
-    const apiKey = context.env?.GEMINI_API_KEY?.trim();
+    const apiKey = cleanApiKey(context.env?.GEMINI_API_KEY);
     if (!apiKey) {
       return new Response(
         JSON.stringify({
@@ -191,7 +238,7 @@ export async function onRequestPost(context) {
     const northDegree = Number.isFinite(rawDeg) ? ((rawDeg % 360) + 360) % 360 : 0;
     const expertDebateMode = Boolean(body.expertDebateMode);
 
-    let imagePart = null;
+    let imageBlock = null;
     if (typeof body.imageBase64 === 'string' && body.imageBase64.trim().length > 0) {
       const cleaned = body.imageBase64.includes(',')
         ? body.imageBase64.split(',')[1] || ''
@@ -208,23 +255,27 @@ export async function onRequestPost(context) {
           ? body.imageMimeType
           : 'image/jpeg';
 
-      imagePart = {
-        inline_data: {
-          mime_type: mimeType,
-          data: cleaned,
-        },
+      imageBlock = {
+        type: 'image',
+        mime_type: mimeType,
+        data: cleaned,
       };
     }
 
+    const includeFloorPlan = Boolean(imageBlock);
     const promptText = [
       'Client Spatial Profile:',
       `- Property Type: ${propertyType}`,
-      `- Hemisphere: ${hemisphere} Hemisphere`,
+      `- Hemisphere: ${hemisphere} Hemisphere (${
+        hemisphere === 'Southern'
+          ? 'peak solar path is to the NORTH; South receives cool indirect light'
+          : 'peak solar path is to the SOUTH; North receives cool indirect light'
+      })`,
       `- Primary Goal: ${primaryGoal}`,
       `- Constraint Level: ${constraintLevel}`,
       `- Compass North Reference Heading: ${Math.round(northDegree)}°`,
       `- Expert Debate Mode: ${expertDebateMode ? 'ENABLED' : 'Disabled'}`,
-      imagePart
+      includeFloorPlan
         ? `- Multimodal Floor-Plan Inspection: Image attached. Analyze zones relative to ${Math.round(northDegree)}° North heading.`
         : '',
       '',
@@ -234,11 +285,10 @@ export async function onRequestPost(context) {
       .filter(Boolean)
       .join('\n');
 
-    const parts = imagePart ? [imagePart, { text: promptText }] : [{ text: promptText }];
-    const responseSchema = buildResponseSchema(expertDebateMode, Boolean(imagePart));
+    const schema = buildResponseSchema(expertDebateMode, includeFloorPlan);
 
     const upstream = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/interactions',
       {
         method: 'POST',
         headers: {
@@ -246,11 +296,19 @@ export async function onRequestPost(context) {
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({
-          system_instruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
-          contents: [{ role: 'user', parts }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema,
+          model: 'gemini-helium',
+          system_instruction: SYSTEM_INSTRUCTION,
+          input: imageBlock
+            ? [imageBlock, { type: 'text', text: promptText }]
+            : promptText,
+          store: false,
+          generation_config: {
+            thinking_level: 'low',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
           },
         }),
       }
@@ -258,17 +316,49 @@ export async function onRequestPost(context) {
 
     if (!upstream.ok) {
       const errBody = await upstream.text();
-      console.error('Gemini API error:', upstream.status, errBody.slice(0, 400));
+      const detail = extractErrorDetail(errBody);
+      // Redact any accidental key fragment just in case
+      const safeDetail = detail.replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]');
+      console.error('Gemini API error:', upstream.status, safeDetail);
+
+      let userMessage;
+      let status = 502;
+      let code = 'UPSTREAM_ERROR';
+
+      if (upstream.status === 401 || upstream.status === 403) {
+        status = upstream.status;
+        code = 'KEY_INVALID';
+        userMessage = `Gemini API authentication failed (HTTP ${upstream.status}). Check that GEMINI_API_KEY is valid and has no HTTP-referrer restrictions blocking Cloudflare server requests.`;
+      } else if (upstream.status === 404) {
+        status = 502;
+        code = 'MODEL_NOT_FOUND';
+        userMessage = `Gemini endpoint or model not found (HTTP 404): ${safeDetail || 'Verify the model name and API version.'}`;
+      } else if (upstream.status === 429) {
+        status = 429;
+        code = 'QUOTA_EXCEEDED';
+        userMessage = `Gemini API rate limit or quota reached (HTTP 429): ${safeDetail || 'Please wait a minute or check billing/quota limits in Google AI Studio.'}`;
+      } else if (upstream.status === 400) {
+        status = 400;
+        code = 'BAD_REQUEST';
+        userMessage = `Gemini API rejected the request (HTTP 400): ${safeDetail || 'Please check the API key format and request payload.'}`;
+      } else {
+        userMessage = `Gemini API returned HTTP ${upstream.status}: ${safeDetail || 'Temporary upstream issue. Please retry.'}`;
+      }
+
       return new Response(
-        JSON.stringify({ error: 'Upstream AI analysis failed. Please verify your API key and quota.' }),
-        { status: upstream.status === 429 ? 429 : 502, headers }
+        JSON.stringify({
+          error: userMessage,
+          code,
+          upstreamStatus: upstream.status,
+        }),
+        { status, headers }
       );
     }
 
     const payload = await upstream.json();
-    const rawJson = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const rawJson = extractOutputText(payload);
     if (!rawJson) {
-      return new Response(JSON.stringify({ error: 'Empty response received from model.' }), {
+      return new Response(JSON.stringify({ error: 'Empty response received from Gemini model.' }), {
         status: 502,
         headers,
       });
@@ -277,10 +367,12 @@ export async function onRequestPost(context) {
     const parsed = JSON.parse(rawJson);
     return new Response(JSON.stringify({ data: parsed }), { status: 200, headers });
   } catch (err) {
-    console.error('[functions/api/vaastu] Error:', err);
-    return new Response(JSON.stringify({ error: 'Consultation processing failed.' }), {
-      status: 500,
-      headers,
-    });
+    console.error('[functions/api/vaastu] Error:', err instanceof Error ? err.message : err);
+    return new Response(
+      JSON.stringify({
+        error: 'Consultation processing failed on Cloudflare Pages Function.',
+      }),
+      { status: 500, headers }
+    );
   }
 }
