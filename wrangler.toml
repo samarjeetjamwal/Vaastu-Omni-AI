@@ -1,0 +1,7 @@
+name = "vaastu-omni-ai"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "dist"
+
+[[kv_namespaces]]
+binding = "CREDITS_KV"
+id = "72a7d3caa7384cfdbdec0ff8dad2f71a"

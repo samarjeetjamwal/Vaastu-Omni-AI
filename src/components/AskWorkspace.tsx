@@ -1,7 +1,20 @@
-import { AlertCircle, ArrowRight, History, Loader2, RotateCcw, Scale } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  ExternalLink,
+  History,
+  Loader2,
+  RotateCcw,
+  Scale,
+} from 'lucide-react';
 import type { ConsultationRecord, PropertyContext, ScenarioChip } from '../lib/types';
 import { SCENARIO_CHIPS } from '../lib/vaastuZones';
 import { getZoneByHeading, normalizeHeading } from '../lib/vaastuMath';
+import {
+  BUY_CREDITS_LABEL,
+  RAZORPAY_PAYMENT_URL,
+  isCreditOrAuthErrorStatus,
+} from '../lib/credits';
 import { ConsultationDossier } from './ConsultationDossier';
 
 const HERO_IMAGE = '/src/assets/images/hero_courtyard_sanctuary_1798349852110.jpg';
@@ -16,7 +29,14 @@ interface AskWorkspaceProps {
   onToggleDebateMode: () => void;
   isLoading: boolean;
   error: string | null;
+  errorStatus: number | null;
   apiConfigured: boolean | null;
+  userEmail: string;
+  onUserEmailChange: (val: string) => void;
+  accessCode: string;
+  onAccessCodeChange: (val: string) => void;
+  creditsRemaining: number | null;
+  adminBypassActive: boolean;
   activeRecord: ConsultationRecord | null;
   history: ConsultationRecord[];
   checkedActions: Record<string, boolean>;
@@ -37,7 +57,14 @@ export function AskWorkspace({
   onToggleDebateMode,
   isLoading,
   error,
+  errorStatus,
   apiConfigured,
+  userEmail,
+  onUserEmailChange,
+  accessCode,
+  onAccessCodeChange,
+  creditsRemaining,
+  adminBypassActive,
   activeRecord,
   history,
   checkedActions,
@@ -167,28 +194,79 @@ export function AskWorkspace({
               />
             </div>
 
-            {/* Compact Heading Alignment + Submit Row */}
-            <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[#EFEAE0] pt-4">
-              <div className="flex flex-wrap items-center gap-3 text-xs text-[#5C615D]">
-                <label htmlFor="quick-heading" className="font-medium text-[#1F2421]">
-                  Entrance / Facing Heading:
+            {/* Access Credentials & Credit Purchase Row above Analyze Space */}
+            <div className="flex flex-col gap-4 border-t border-[#EFEAE0] pt-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="mb-1 block text-[11px] font-medium text-[#5C615D]">
+                    Email (optional locally · required for credit passes)
+                  </span>
+                  <input
+                    type="email"
+                    autoComplete="email"
+                    value={userEmail}
+                    onChange={(e) => onUserEmailChange(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full rounded-sm border border-[#DCD5C8] bg-[#FAF8F4] px-3 py-1.5 text-xs text-[#1F2421] placeholder:text-[#8E938F] focus:border-[#B5893D] focus:bg-white focus:outline-none"
+                  />
                 </label>
-                <input
-                  id="quick-heading"
-                  type="number"
-                  min={0}
-                  max={359}
-                  value={Math.round(normalizeHeading(northDegree))}
-                  onChange={(e) => onNorthDegreeChange(Number(e.target.value) || 0)}
-                  className="w-20 rounded-sm border border-[#DCD5C8] bg-[#FAF8F4] px-2.5 py-1.5 font-mono text-xs text-[#1F2421] tabular-nums focus:border-[#B5893D] focus:outline-none"
-                />
-                <span className="text-[#5C615D]">
-                  ° · <span className="font-medium text-[#1F2421]">{activeZone.code}</span> (
-                  {activeZone.sanskritName})
-                </span>
+                <label className="block">
+                  <span className="mb-1 block text-[11px] font-medium text-[#5C615D]">
+                    Access Code
+                  </span>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={accessCode}
+                    onChange={(e) => onAccessCodeChange(e.target.value)}
+                    placeholder="Enter purchased pass code"
+                    className="w-full rounded-sm border border-[#DCD5C8] bg-[#FAF8F4] px-3 py-1.5 text-xs text-[#1F2421] placeholder:text-[#8E938F] focus:border-[#B5893D] focus:bg-white focus:outline-none"
+                  />
+                </label>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3 text-xs text-[#5C615D]">
+                  <a
+                    href={RAZORPAY_PAYMENT_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-sm border border-[#B5893D] bg-[#F7F1E3] px-3.5 py-2 text-xs font-medium text-[#1F2421] whitespace-nowrap shrink-0 transition-colors hover:bg-[#EFE2C1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B5893D]"
+                  >
+                    <span>{BUY_CREDITS_LABEL}</span>
+                    <ExternalLink className="h-3.5 w-3.5 text-[#8C6726]" aria-hidden="true" />
+                  </a>
+                  {adminBypassActive && (
+                    <span className="font-medium text-[#4A6B5D]">Admin bypass active</span>
+                  )}
+                  {!adminBypassActive && creditsRemaining !== null && (
+                    <span className="font-mono text-[#5C615D] tabular-nums">
+                      {creditsRemaining} {creditsRemaining === 1 ? 'credit' : 'credits'} remaining
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-xs text-[#5C615D]">
+                  <label htmlFor="quick-heading" className="font-medium text-[#1F2421]">
+                    Entrance / Facing Heading:
+                  </label>
+                  <input
+                    id="quick-heading"
+                    type="number"
+                    min={0}
+                    max={359}
+                    value={Math.round(normalizeHeading(northDegree))}
+                    onChange={(e) => onNorthDegreeChange(Number(e.target.value) || 0)}
+                    className="w-20 rounded-sm border border-[#DCD5C8] bg-[#FAF8F4] px-2.5 py-1.5 font-mono text-xs text-[#1F2421] tabular-nums focus:border-[#B5893D] focus:outline-none"
+                  />
+                  <span className="text-[#5C615D]">
+                    ° · <span className="font-medium text-[#1F2421]">{activeZone.code}</span> (
+                    {activeZone.sanskritName})
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-1">
                 {question.trim().length > 0 && (
                   <button
                     type="button"
@@ -240,7 +318,7 @@ export function AskWorkspace({
           </div>
         </div>
 
-        {/* Error state */}
+        {/* Error state (401/403 displays Buy Credits ₹399 for 4 Queries Razorpay link) */}
         {error && (
           <div
             role="alert"
@@ -250,13 +328,28 @@ export function AskWorkspace({
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{error}</span>
             </div>
-            <button
-              type="button"
-              onClick={onPreviewSample}
-              className="whitespace-nowrap shrink-0 rounded-sm border border-[#9A4A3A]/50 bg-white px-3.5 py-1.5 font-medium text-[#1F2421] hover:bg-[#FAF8F4]"
-            >
-              View Offline Preview Sample
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {isCreditOrAuthErrorStatus(errorStatus) && (
+                <a
+                  href={RAZORPAY_PAYMENT_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-sm border border-[#B5893D] bg-[#F7F1E3] px-3.5 py-1.5 font-medium text-[#1F2421] transition-colors hover:bg-[#EFE2C1]"
+                >
+                  <span>{BUY_CREDITS_LABEL}</span>
+                  <ExternalLink className="h-3.5 w-3.5 text-[#8C6726]" aria-hidden="true" />
+                </a>
+              )}
+              {!isCreditOrAuthErrorStatus(errorStatus) && (
+                <button
+                  type="button"
+                  onClick={onPreviewSample}
+                  className="whitespace-nowrap shrink-0 rounded-sm border border-[#9A4A3A]/50 bg-white px-3.5 py-1.5 font-medium text-[#1F2421] hover:bg-[#FAF8F4]"
+                >
+                  View Offline Preview Sample
+                </button>
+              )}
+            </div>
           </div>
         )}
       </section>

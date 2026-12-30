@@ -12,6 +12,9 @@
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_BASE64_LENGTH = 8 * 1024 * 1024; // ~6 MB decoded
+const ADMIN_EMAIL = 'samarjeetjamwal@gmail.com';
+const RAZORPAY_PAYMENT_URL = 'https://rzp.io/rzp/yI4WTkN';
+const BUY_CREDITS_LABEL = 'Buy Credits (₹399 for 4 Queries)';
 
 const SYSTEM_INSTRUCTION = `You are VAASTU OMNI: The Grandmaster Spatial Intelligence Engine—a world-renowned scholar of classical Vaastu Shastra, sacred geometry (Manasara, Mayamatam, Samarangana Sutradhara, Vishwakarma Prakash, Brihat Samhita), and a principal environmental architect versed in building physics, solar azimuth, thermal comfort, circadian lighting, acoustics, and biophilic psychology.
 
@@ -134,6 +137,144 @@ function cleanApiKey(raw) {
   return raw.trim().replace(/^['"]|['"]$/g, '').trim();
 }
 
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0 && a.length > 0;
+}
+
+function parseCreditRecord(raw) {
+  if (raw == null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (/^-?\d+$/.test(trimmed)) {
+    const credits = Number.parseInt(trimmed, 10);
+    return Number.isFinite(credits) ? { credits } : null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const rawCount =
+      typeof parsed.credits === 'number'
+        ? parsed.credits
+        : typeof parsed.remaining === 'number'
+          ? parsed.remaining
+          : typeof parsed.balance === 'number'
+            ? parsed.balance
+            : typeof parsed.credits === 'string' && /^-?\d+$/.test(parsed.credits.trim())
+              ? Number.parseInt(parsed.credits.trim(), 10)
+              : NaN;
+    if (!Number.isFinite(rawCount)) return null;
+    const code =
+      typeof parsed.accessCode === 'string'
+        ? parsed.accessCode.trim()
+        : typeof parsed.code === 'string'
+          ? parsed.code.trim()
+          : undefined;
+    const email =
+      typeof parsed.email === 'string' && parsed.email.trim()
+        ? parsed.email.trim().toLowerCase()
+        : undefined;
+    return { credits: Math.floor(rawCount), code: code || undefined, email, rawObject: parsed };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCreditCheck(env, email, accessCode) {
+  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedCode = accessCode.trim();
+  const masterCode = cleanApiKey(env?.ADMIN_MASTER_CODE);
+
+  // Admin bypass: samarjeetjamwal@gmail.com + env.ADMIN_MASTER_CODE
+  if (
+    normalizedEmail === ADMIN_EMAIL &&
+    masterCode.length > 0 &&
+    timingSafeEqualStr(normalizedCode, masterCode)
+  ) {
+    return { allowed: true, adminBypass: true, kvKey: null, record: null };
+  }
+
+  // If CREDITS_KV is not bound in this environment, allow without blocking
+  const kv = env?.CREDITS_KV;
+  if (!kv || typeof kv.get !== 'function') {
+    return { allowed: true, adminBypass: false, kvKey: null, record: null };
+  }
+
+  if (!normalizedEmail || !normalizedCode) {
+    return {
+      allowed: false,
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      error: `Please enter your email and access code to analyze a space. Need queries? ${BUY_CREDITS_LABEL} at ${RAZORPAY_PAYMENT_URL}.`,
+    };
+  }
+
+  // Support records keyed by normalized email (requiring code match) OR by accessCode
+  let kvKey = null;
+  let record = null;
+
+  const byEmailRaw = await kv.get(normalizedEmail);
+  const byEmail = parseCreditRecord(byEmailRaw);
+  if (byEmail) {
+    if (byEmail.code) {
+      if (!timingSafeEqualStr(normalizedCode, byEmail.code)) {
+        return {
+          allowed: false,
+          status: 401,
+          code: 'INVALID_ACCESS_CODE',
+          error: `Invalid access code for ${normalizedEmail}. Need queries? ${BUY_CREDITS_LABEL}.`,
+        };
+      }
+      kvKey = normalizedEmail;
+      record = byEmail;
+    }
+  }
+
+  if (!record) {
+    const byCodeRaw = await kv.get(normalizedCode);
+    const byCode = parseCreditRecord(byCodeRaw);
+    if (byCode) {
+      if (byCode.email && byCode.email !== normalizedEmail) {
+        return {
+          allowed: false,
+          status: 401,
+          code: 'INVALID_ACCESS_CODE',
+          error: `This access code is registered to a different email. Need queries? ${BUY_CREDITS_LABEL}.`,
+        };
+      }
+      kvKey = normalizedCode;
+      record = byCode;
+    }
+  }
+
+  if (!record || !kvKey) {
+    return {
+      allowed: false,
+      status: 401,
+      code: 'INVALID_ACCESS_CODE',
+      error: `No active credit pass found for these details. ${BUY_CREDITS_LABEL} to receive an access code.`,
+    };
+  }
+
+  if (record.credits <= 0) {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'NO_CREDITS',
+      error: `Your query credits are exhausted (0 remaining). ${BUY_CREDITS_LABEL} to continue.`,
+    };
+  }
+
+  return { allowed: true, adminBypass: false, kvKey, record };
+}
+
 function extractErrorDetail(errText) {
   try {
     const parsed = JSON.parse(errText);
@@ -179,7 +320,7 @@ function corsHeaders(request) {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': origin || '*',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, X-User-Email, X-Access-Code',
     Vary: 'Origin',
   };
 }
@@ -225,6 +366,27 @@ export async function onRequestPost(context) {
         status: 400,
         headers,
       });
+    }
+
+    const email =
+      typeof body?.email === 'string'
+        ? body.email
+        : context.request.headers.get('X-User-Email') || '';
+    const accessCode =
+      typeof body?.accessCode === 'string'
+        ? body.accessCode
+        : context.request.headers.get('X-Access-Code') || '';
+
+    const creditCheck = await resolveCreditCheck(context.env, email, accessCode);
+    if (!creditCheck.allowed) {
+      return new Response(
+        JSON.stringify({
+          error: creditCheck.error,
+          code: creditCheck.code,
+          paymentUrl: RAZORPAY_PAYMENT_URL,
+        }),
+        { status: creditCheck.status, headers }
+      );
     }
 
     const propertyType = String(body.context?.propertyType || 'Apartment').slice(0, 60);
@@ -365,7 +527,35 @@ export async function onRequestPost(context) {
     }
 
     const parsed = JSON.parse(rawJson);
-    return new Response(JSON.stringify({ data: parsed }), { status: 200, headers });
+    let creditsRemaining = null;
+
+    // Deduct 1 credit strictly after a successful Gemini response (skipped for admin bypass)
+    if (
+      !creditCheck.adminBypass &&
+      creditCheck.kvKey &&
+      creditCheck.record &&
+      context.env?.CREDITS_KV
+    ) {
+      const nextCredits = Math.max(0, creditCheck.record.credits - 1);
+      creditsRemaining = nextCredits;
+      const updatedValue = creditCheck.record.rawObject
+        ? JSON.stringify({
+            ...creditCheck.record.rawObject,
+            credits: nextCredits,
+            updatedAt: new Date().toISOString(),
+          })
+        : String(nextCredits);
+      await context.env.CREDITS_KV.put(creditCheck.kvKey, updatedValue);
+    }
+
+    return new Response(
+      JSON.stringify({
+        data: parsed,
+        adminBypass: Boolean(creditCheck.adminBypass),
+        creditsRemaining,
+      }),
+      { status: 200, headers }
+    );
   } catch (err) {
     console.error('[functions/api/vaastu] Error:', err instanceof Error ? err.message : err);
     return new Response(

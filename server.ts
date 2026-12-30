@@ -8,6 +8,7 @@ import {
   VAASTU_SYSTEM_INSTRUCTION,
   buildVaastuResponseSchema,
 } from './src/lib/vaastuPrompt.js';
+import { ADMIN_EMAIL, timingSafeEqualStr } from './src/lib/credits.js';
 
 dotenv.config();
 
@@ -33,6 +34,7 @@ function getGeminiClient(): GoogleGenAI | null {
 app.get('/api/vaastu/health', (_req, res) => {
   res.json({
     configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    creditsRequired: false,
     runtime: 'express',
   });
 });
@@ -51,7 +53,23 @@ app.post('/api/vaastu', async (req, res) => {
       expertDebateMode?: unknown;
       imageBase64?: unknown;
       imageMimeType?: unknown;
+      email?: unknown;
+      accessCode?: unknown;
     };
+
+    const email =
+      typeof body?.email === 'string'
+        ? body.email.trim().toLowerCase()
+        : String(req.headers['x-user-email'] || '').trim().toLowerCase();
+    const accessCode =
+      typeof body?.accessCode === 'string'
+        ? body.accessCode.trim()
+        : String(req.headers['x-access-code'] || '').trim();
+    const masterCode = process.env.ADMIN_MASTER_CODE?.trim() || '';
+    const adminBypass =
+      email === ADMIN_EMAIL &&
+      masterCode.length > 0 &&
+      timingSafeEqualStr(accessCode, masterCode);
 
     const question = typeof body?.question === 'string' ? body.question.trim() : '';
     if (!question || question.length < 4) {
@@ -147,7 +165,7 @@ app.post('/api/vaastu', async (req, res) => {
     }
 
     const parsed = JSON.parse(rawText);
-    return res.json({ data: parsed });
+    return res.json({ data: parsed, adminBypass, creditsRemaining: null });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unexpected server error.';
     if (/API_KEY_INVALID|PERMISSION_DENIED|401|403/i.test(message)) {

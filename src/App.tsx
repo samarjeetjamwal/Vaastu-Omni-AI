@@ -63,7 +63,12 @@ export default function App() {
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
+  const [userEmail, setUserEmail] = useState<string>('');
+  const [accessCode, setAccessCode] = useState<string>('');
+  const [creditsRemaining, setCreditsRemaining] = useState<number | null>(null);
+  const [adminBypassActive, setAdminBypassActive] = useState<boolean>(false);
 
   useEffect(() => {
     try {
@@ -116,6 +121,7 @@ export default function App() {
         (customQuestion ?? question).trim() ||
         'L-shaped apartment facing South-West with a North-East toilet and two people working from home—how do I prioritize fixes without demolition?';
       setError(null);
+      setErrorStatus(null);
       const result = buildPreviewDossier(
         q,
         context,
@@ -150,6 +156,7 @@ export default function App() {
 
       setIsLoading(true);
       setError(null);
+      setErrorStatus(null);
 
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 35000);
@@ -164,6 +171,8 @@ export default function App() {
             context,
             northDegree: normalizeHeading(northDegree),
             expertDebateMode,
+            email: userEmail.trim() || undefined,
+            accessCode: accessCode.trim() || undefined,
             imageBase64: withImage && uploadedImageDataUrl ? uploadedImageDataUrl : undefined,
             imageMimeType: withImage && uploadedImageDataUrl ? uploadedImageMime : undefined,
           }),
@@ -174,9 +183,12 @@ export default function App() {
           data?: unknown;
           error?: string;
           code?: string;
+          creditsRemaining?: number | null;
+          adminBypass?: boolean;
         };
 
         if (!response.ok) {
+          setErrorStatus(response.status);
           if (payload.code === 'KEY_MISSING' || response.status === 404) {
             setApiConfigured(false);
           }
@@ -199,6 +211,10 @@ export default function App() {
           result: normalized,
         };
         setApiConfigured(true);
+        setAdminBypassActive(Boolean(payload.adminBypass));
+        setCreditsRemaining(
+          typeof payload.creditsRemaining === 'number' ? payload.creditsRemaining : null
+        );
         saveRecord(record);
         setActiveMode('ask');
       } catch (err: unknown) {
@@ -215,6 +231,7 @@ export default function App() {
       }
     },
     [
+      accessCode,
       context,
       expertDebateMode,
       northDegree,
@@ -222,6 +239,7 @@ export default function App() {
       saveRecord,
       uploadedImageDataUrl,
       uploadedImageMime,
+      userEmail,
     ]
   );
 
@@ -234,6 +252,7 @@ export default function App() {
     setNorthDegree(chip.northDegree);
     setContext((prev) => ({ ...prev, ...chip.contextPatch }));
     setError(null);
+    setErrorStatus(null);
   };
 
   const handleOpenReport = () => {
@@ -276,7 +295,14 @@ export default function App() {
             onToggleDebateMode={() => setExpertDebateMode((v) => !v)}
             isLoading={isLoading}
             error={error}
+            errorStatus={errorStatus}
             apiConfigured={apiConfigured}
+            userEmail={userEmail}
+            onUserEmailChange={setUserEmail}
+            accessCode={accessCode}
+            onAccessCodeChange={setAccessCode}
+            creditsRemaining={creditsRemaining}
+            adminBypassActive={adminBypassActive}
             activeRecord={activeRecord}
             history={history}
             checkedActions={checkedActions}
@@ -287,6 +313,7 @@ export default function App() {
             onSelectHistory={(rec) => {
               setActiveRecord(rec);
               setError(null);
+              setErrorStatus(null);
             }}
             onOpenReport={handleOpenReport}
           />
@@ -305,6 +332,7 @@ export default function App() {
             }}
             isLoading={isLoading}
             error={error}
+            errorStatus={errorStatus}
             onInspectSubmit={(q) => {
               if (apiConfigured === false) {
                 runPreviewSample(q, Boolean(uploadedImageDataUrl));

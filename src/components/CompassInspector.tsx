@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import {
   AlertCircle,
   Compass,
+  ExternalLink,
   Eye,
   EyeOff,
   Loader2,
@@ -16,6 +17,11 @@ import {
   getZoneByHeading,
   normalizeHeading,
 } from '../lib/vaastuMath';
+import {
+  BUY_CREDITS_LABEL,
+  RAZORPAY_PAYMENT_URL,
+  isCreditOrAuthErrorStatus,
+} from '../lib/credits';
 
 const SAMPLE_PLAN_URL = '/src/assets/images/sample_floorplan_villa_1798349852947.jpg';
 
@@ -28,6 +34,7 @@ interface CompassInspectorProps {
   onImageSelected: (dataUrl: string | null, mimeType: string) => void;
   isLoading: boolean;
   error: string | null;
+  errorStatus: number | null;
   onInspectSubmit: (question: string) => void;
 }
 
@@ -48,6 +55,7 @@ export function CompassInspector({
   onImageSelected,
   isLoading,
   error,
+  errorStatus,
   onInspectSubmit,
 }: CompassInspectorProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -543,12 +551,35 @@ export function CompassInspector({
             {error && (
               <div
                 role="alert"
-                className="flex items-start gap-2 border border-[#E2C4BD] bg-[#F8ECE9] px-3 py-2 text-xs text-[#6B2F23]"
+                className="flex flex-col gap-2.5 border border-[#E2C4BD] bg-[#F8ECE9] px-3.5 py-3 text-xs text-[#6B2F23]"
               >
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{error}</span>
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{error}</span>
+                </div>
+                {isCreditOrAuthErrorStatus(errorStatus) && (
+                  <a
+                    href={RAZORPAY_PAYMENT_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex w-fit items-center gap-1.5 rounded-sm border border-[#B5893D] bg-[#F7F1E3] px-3 py-1.5 font-medium text-[#1F2421] transition-colors hover:bg-[#EFE2C1]"
+                  >
+                    <span>{BUY_CREDITS_LABEL}</span>
+                    <ExternalLink className="h-3.5 w-3.5 text-[#8C6726]" aria-hidden="true" />
+                  </a>
+                )}
               </div>
             )}
+
+            <a
+              href={RAZORPAY_PAYMENT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-sm border border-[#B5893D] bg-[#F7F1E3] px-4 py-2 text-xs font-medium text-[#1F2421] transition-colors hover:bg-[#EFE2C1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B5893D]"
+            >
+              <span>{BUY_CREDITS_LABEL}</span>
+              <ExternalLink className="h-3.5 w-3.5 text-[#8C6726]" aria-hidden="true" />
+            </a>
 
             <button
               type="submit"
