@@ -31,9 +31,109 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+const PRIMARY_OR_MODEL = 'google/gemma-4-31b-it:free';
+const FALLBACK_OR_MODEL = 'openrouter/free';
+const GEMINI_TIMEOUT_MS = 18000;
+const OPENROUTER_TIMEOUT_MS = 25000;
+
+function redactSecrets(text: string): string {
+  return String(text || '')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/sk-or-(?:v1-)?[0-9A-Za-z_-]{10,}/gi, '[REDACTED]');
+}
+
+function stripMarkdownFences(text: string): string {
+  let cleaned = String(text || '').trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  }
+  return cleaned;
+}
+
+function parseAiJson(rawText: string): Record<string, unknown> {
+  const cleaned = stripMarkdownFences(rawText);
+  if (!cleaned) throw new Error('Empty JSON content');
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('AI response JSON must be an object');
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      const sliced = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+      if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) {
+        return sliced as Record<string, unknown>;
+      }
+    }
+    throw new Error('Invalid JSON returned by AI provider');
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`);
+          err.name = 'AbortError';
+          reject(err);
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function buildOpenRouterSchemaPrompt(includeDebate: boolean, includeFloorPlan: boolean): string {
+  const baseShape: Record<string, unknown> = {
+    executive_verdict: 'string',
+    vaastu_alignment_score: 75,
+    score_label: 'string',
+    severity_tier: 'Optimal | Minor Imbalance | Moderate Conflict | High Priority',
+    shastra_basis: 'string',
+    classical_texts: ['string'],
+    modern_science_lens: 'string',
+    elemental_balance: { earth: 70, water: 65, fire: 60, air: 75, space: 80 },
+    action_plan: [
+      {
+        priority: 'Immediate (Today) | Short-Term (Decor/Layout) | Architectural (If Renovating)',
+        action: 'string',
+        why_it_works: 'string',
+        estimated_effort: 'string',
+      },
+    ],
+    myths_vs_reality: { myth: 'string', reality: 'string' },
+    follow_up_questions: ['string'],
+  };
+  if (includeDebate) {
+    baseShape.expert_debate = {
+      traditional_stance: 'string',
+      modern_adaptation: 'string',
+      grandmaster_synthesis: 'string',
+    };
+  }
+  if (includeFloorPlan) {
+    baseShape.floor_plan_observations = {
+      brahmasthan_status: 'string',
+      light_and_airflow: 'string',
+      zone_highlights: [{ zone: 'string', status: 'Aligned | Attention | Conflict', note: 'string' }],
+    };
+  }
+  return `${VAASTU_SYSTEM_INSTRUCTION}\n\nReturn ONLY a raw JSON object matching this exact structure (no markdown fences):\n${JSON.stringify(baseShape)}`;
+}
+
 app.get('/api/vaastu/health', (_req, res) => {
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY?.trim());
   res.json({
-    configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    configured: hasGemini || hasOpenRouter,
+    providers: { gemini: hasGemini, openrouter: hasOpenRouter },
     creditsRequired: false,
     runtime: 'express',
   });
@@ -80,7 +180,8 @@ app.post('/api/vaastu', async (req, res) => {
     }
 
     const ai = getGeminiClient();
-    if (!ai) {
+    const openRouterKey = process.env.OPENROUTER_API_KEY?.trim() || '';
+    if (!ai && !openRouterKey) {
       return res.status(503).json({
         error: 'GEMINI_API_KEY is not configured on the server.',
         code: 'KEY_MISSING',
@@ -141,45 +242,181 @@ app.post('/api/vaastu', async (req, res) => {
       .join('\n');
 
     const schema = buildVaastuResponseSchema(expertDebateMode, includeFloorPlan);
+    const systemInstruction = `${VAASTU_SYSTEM_INSTRUCTION}\n\nBe concise, crisp, and authoritative so every field is thorough yet scannable.`;
+    const input = imageBlock
+      ? [imageBlock, { type: 'text' as const, text: promptText }]
+      : promptText;
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: `${VAASTU_SYSTEM_INSTRUCTION}\n\nBe concise, crisp, and authoritative so every field is thorough yet scannable.`,
-      input: imageBlock
-        ? [imageBlock, { type: 'text', text: promptText }]
-        : promptText,
-      store: false,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema,
-      },
+    let parsed: Record<string, unknown> | null = null;
+    let provider: 'gemini' | 'openrouter' = 'gemini';
+    let lastErrorMessage = '';
+
+    // 1. Primary Attempt — Google Gemini fast model (gemini-3.5-flash-lite, minimal thinking)
+    if (ai) {
+      try {
+        const interaction = await withTimeout(
+          ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            system_instruction: systemInstruction,
+            input,
+            store: false,
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema,
+            },
+          }),
+          GEMINI_TIMEOUT_MS,
+          'Gemini primary request'
+        );
+        const rawText = interaction.output_text?.trim() || '';
+        if (rawText) {
+          parsed = parseAiJson(rawText);
+          provider = 'gemini';
+        } else {
+          lastErrorMessage = 'Empty response received from Gemini.';
+        }
+      } catch (err: unknown) {
+        lastErrorMessage = redactSecrets(err instanceof Error ? err.message : String(err));
+        console.warn('[/api/vaastu] Gemini primary failed:', lastErrorMessage);
+      }
+
+      // 1b. Quick secondary Gemini attempt only for transient/timeout failures (skip auth/quota)
+      if (!parsed && !/API_KEY_INVALID|PERMISSION_DENIED|401|403|RESOURCE_EXHAUSTED|429/i.test(lastErrorMessage)) {
+        try {
+          const retryInteraction = await withTimeout(
+            ai.interactions.create({
+              model: 'gemini-helium',
+              system_instruction: systemInstruction,
+              input,
+              store: false,
+              generation_config: {
+                thinking_level: 'minimal',
+              },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema,
+              },
+            }),
+            15000,
+            'Gemini fallback request'
+          );
+          const rawRetry = retryInteraction.output_text?.trim() || '';
+          if (rawRetry) {
+            parsed = parseAiJson(rawRetry);
+            provider = 'gemini';
+          }
+        } catch (err: unknown) {
+          const retryMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+          console.warn('[/api/vaastu] Gemini secondary failed:', retryMsg);
+          lastErrorMessage = retryMsg || lastErrorMessage;
+        }
+      }
+    }
+
+    // 2. Automatic Fallback — OpenRouter (when configured)
+    if (!parsed && openRouterKey) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS);
+      try {
+        const userContent = imageBlock
+          ? [
+              { type: 'text', text: promptText },
+              {
+                type: 'image_url',
+                image_url: { url: `data:${imageBlock.mime_type};base64,${imageBlock.data}` },
+              },
+            ]
+          : promptText;
+        const upstream = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${openRouterKey}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': 'https://www.tsiarchitects.com',
+            'X-Title': 'Vaastu Omni AI',
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            models: [PRIMARY_OR_MODEL, FALLBACK_OR_MODEL],
+            messages: [
+              {
+                role: 'system',
+                content: buildOpenRouterSchemaPrompt(expertDebateMode, includeFloorPlan),
+              },
+              { role: 'user', content: userContent },
+            ],
+            response_format: { type: 'json_object' },
+          }),
+        });
+        if (upstream.ok) {
+          const payload = (await upstream.json()) as {
+            choices?: Array<{ message?: { content?: unknown } }>;
+          };
+          const content = payload?.choices?.[0]?.message?.content;
+          const rawOr =
+            typeof content === 'string'
+              ? content
+              : Array.isArray(content)
+                ? content
+                    .map((p: { text?: string } | string) =>
+                      typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : ''
+                    )
+                    .join('')
+                : '';
+          if (rawOr.trim()) {
+            parsed = parseAiJson(rawOr);
+            provider = 'openrouter';
+          }
+        } else {
+          lastErrorMessage = `OpenRouter HTTP ${upstream.status}`;
+        }
+      } catch (err: unknown) {
+        lastErrorMessage = redactSecrets(err instanceof Error ? err.message : String(err));
+        console.error('[/api/vaastu] OpenRouter fallback failed:', lastErrorMessage);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    if (!parsed) {
+      if (/API_KEY_INVALID|PERMISSION_DENIED|401|403/i.test(lastErrorMessage)) {
+        return res.status(401).json({
+          error: 'Unable to authenticate with the Gemini API. Please verify GEMINI_API_KEY in Settings > Secrets.',
+          code: 'KEY_INVALID',
+        });
+      }
+      if (/RESOURCE_EXHAUSTED|429/i.test(lastErrorMessage)) {
+        return res.status(429).json({
+          error: 'Rate limit or quota reached. Please wait a moment and try again.',
+          code: 'QUOTA_EXCEEDED',
+        });
+      }
+      if (/timed out|AbortError/i.test(lastErrorMessage)) {
+        return res.status(504).json({
+          error: 'Upstream AI analysis timed out. Please retry in a moment.',
+          code: 'UPSTREAM_TIMEOUT',
+        });
+      }
+      return res.status(502).json({
+        error: 'Consultation analysis failed. Please try again.',
+      });
+    }
+
+    return res.json({
+      data: parsed,
+      provider,
+      adminBypass,
+      isAdmin: adminBypass,
+      creditsRemaining: null,
+      remainingCredits: null,
     });
-
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
-      return res.status(502).json({ error: 'The model returned an empty response. Please try again.' });
-    }
-
-    const parsed = JSON.parse(rawText);
-    return res.json({ data: parsed, adminBypass, creditsRemaining: null });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Unexpected server error.';
-    if (/API_KEY_INVALID|PERMISSION_DENIED|401|403/i.test(message)) {
-      return res.status(401).json({
-        error: 'Unable to authenticate with the Gemini API. Please verify GEMINI_API_KEY in Settings > Secrets.',
-        code: 'KEY_INVALID',
-      });
-    }
-    if (/RESOURCE_EXHAUSTED|429/i.test(message)) {
-      return res.status(429).json({
-        error: 'Rate limit or quota reached. Please wait a moment and try again.',
-        code: 'QUOTA_EXCEEDED',
-      });
-    }
+    const message = redactSecrets(err instanceof Error ? err.message : 'Unexpected server error.');
     console.error('[/api/vaastu] Error:', message);
     return res.status(500).json({ error: 'Consultation analysis failed. Please try again.' });
   }

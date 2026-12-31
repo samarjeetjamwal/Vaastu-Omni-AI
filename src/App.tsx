@@ -159,7 +159,8 @@ export default function App() {
       setErrorStatus(null);
 
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+      // Allow enough window for primary Gemini attempt plus automatic fallback
+      const timeoutId = window.setTimeout(() => controller.abort(), 55000);
 
       try {
         const response = await fetch('/api/vaastu', {

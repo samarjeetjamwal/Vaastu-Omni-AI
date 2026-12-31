@@ -2,8 +2,8 @@
  * Cloudflare Pages Function — POST /api/vaastu
  *
  * Uses the Google Gemini Interactions REST API (`v1beta/interactions`) with
- * `gemini-helium` as the primary provider, and automatically falls back to
- * OpenRouter (`openrouter.ai`) if Gemini times out, hits quota/errors, or
+ * `gemini-3.5-flash-lite` (minimal thinking) as the primary provider, and
+ * automatically falls back to OpenRouter (`openrouter.ai`) if Gemini times out, hits quota/errors, or
  * GEMINI_API_KEY is missing.
  *
  * Security:
@@ -15,7 +15,7 @@
 
 const PRIMARY_OR_MODEL = "google/gemma-4-31b-it:free";
 const FALLBACK_OR_MODEL = "openrouter/free";
-const GEMINI_TIMEOUT_MS = 15000;
+const GEMINI_TIMEOUT_MS = 18000;
 const OPENROUTER_TIMEOUT_MS = 25000;
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -441,14 +441,14 @@ async function callGeminiWithTimeout(apiKey, promptText, imageBlock, schema) {
         },
         signal: controller.signal,
         body: JSON.stringify({
-          model: 'gemini-helium',
+          model: 'gemini-3.5-flash-lite',
           system_instruction: SYSTEM_INSTRUCTION,
           input: imageBlock
             ? [imageBlock, { type: 'text', text: promptText }]
             : promptText,
           store: false,
           generation_config: {
-            thinking_level: 'low',
+            thinking_level: 'minimal',
           },
           response_format: {
             type: 'text',
