@@ -2,13 +2,21 @@
  * Cloudflare Pages Function — POST /api/vaastu
  *
  * Uses the Google Gemini Interactions REST API (`v1beta/interactions`) with
- * `gemini-helium`, matching the local Express backend (`server.ts`).
+ * `gemini-helium` as the primary provider, and automatically falls back to
+ * OpenRouter (`openrouter.ai`) if Gemini times out, hits quota/errors, or
+ * GEMINI_API_KEY is missing.
  *
  * Security:
- * - Reads `env.GEMINI_API_KEY` exclusively from Cloudflare Pages Environment Variables.
- * - Never exposes or echoes the API key in responses or logs.
+ * - Reads `env.GEMINI_API_KEY` and `env.OPENROUTER_API_KEY` exclusively from
+ *   Cloudflare Pages Environment Variables / Secrets.
+ * - Never exposes or echoes API keys in responses or logs.
  * - Validates input length, MIME type, and payload size before forwarding.
  */
+
+const PRIMARY_OR_MODEL = "google/gemma-4-31b-it:free";
+const FALLBACK_OR_MODEL = "openrouter/free";
+const GEMINI_TIMEOUT_MS = 15000;
+const OPENROUTER_TIMEOUT_MS = 25000;
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_BASE64_LENGTH = 8 * 1024 * 1024; // ~6 MB decoded
@@ -275,17 +283,105 @@ async function resolveCreditCheck(env, email, accessCode) {
   return { allowed: true, adminBypass: false, kvKey, record };
 }
 
+function redactSecrets(text) {
+  return String(text || '')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/sk-or-(?:v1-)?[0-9A-Za-z_-]{10,}/gi, '[REDACTED]');
+}
+
+function stripMarkdownFences(text) {
+  let cleaned = String(text || '').trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  }
+  return cleaned;
+}
+
+function parseAiJson(rawText) {
+  const cleaned = stripMarkdownFences(rawText);
+  if (!cleaned) {
+    throw new Error('Empty JSON content');
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('AI response JSON must be an object');
+    }
+    return parsed;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      const sliced = JSON.parse(cleaned.slice(start, end + 1));
+      if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) {
+        return sliced;
+      }
+    }
+    throw new Error('Invalid JSON returned by AI provider');
+  }
+}
+
+function buildOpenRouterSchemaPrompt(includeDebate, includeFloorPlan) {
+  const baseShape = {
+    executive_verdict: 'string (concise authoritative verdict)',
+    vaastu_alignment_score: 75,
+    score_label: 'string (e.g., Harmonious, Moderate Alignment, Needs Balancing)',
+    severity_tier: 'Optimal | Minor Imbalance | Moderate Conflict | High Priority',
+    shastra_basis: 'string (classical Shastra principle and zone reasoning)',
+    classical_texts: ['string (e.g., Manasara, Mayamatam)'],
+    modern_science_lens: 'string (solar azimuth, airflow, circadian light, ergonomics)',
+    elemental_balance: { earth: 70, water: 65, fire: 60, air: 75, space: 80 },
+    action_plan: [
+      {
+        priority: 'Immediate (Today) | Short-Term (Decor/Layout) | Architectural (If Renovating)',
+        action: 'string (concrete non-demolition step)',
+        why_it_works: 'string (both Shastra and environmental science rationale)',
+        estimated_effort: 'string (e.g., 10 min, Low cost)',
+      },
+    ],
+    myths_vs_reality: {
+      myth: 'string (common misconception)',
+      reality: 'string (evidence-based classical & scientific reality)',
+    },
+    follow_up_questions: ['string (2-3 smart follow-up questions)'],
+  };
+
+  if (includeDebate) {
+    baseShape.expert_debate = {
+      traditional_stance: 'string',
+      modern_adaptation: 'string',
+      grandmaster_synthesis: 'string',
+    };
+  }
+
+  if (includeFloorPlan) {
+    baseShape.floor_plan_observations = {
+      brahmasthan_status: 'string',
+      light_and_airflow: 'string',
+      zone_highlights: [
+        {
+          zone: 'string',
+          status: 'Aligned | Attention | Conflict',
+          note: 'string',
+        },
+      ],
+    };
+  }
+
+  return `${SYSTEM_INSTRUCTION}\n\nReturn ONLY a raw JSON object matching this exact structure (no markdown fences, no commentary outside JSON):\n${JSON.stringify(baseShape)}`;
+}
+
 function extractErrorDetail(errText) {
   try {
     const parsed = JSON.parse(errText);
     const msg = parsed?.error?.message || parsed?.message || '';
     if (typeof msg === 'string' && msg.trim()) {
-      return msg.trim().slice(0, 240);
+      return redactSecrets(msg.trim().slice(0, 240));
     }
   } catch {
     // Non-JSON upstream error body
   }
-  return errText.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return redactSecrets(String(errText || '').replace(/\s+/g, ' ').trim().slice(0, 200));
 }
 
 function extractOutputText(payload) {
@@ -314,6 +410,177 @@ function extractOutputText(payload) {
   return '';
 }
 
+function extractOpenRouterContent(payload) {
+  const content = payload?.choices?.[0]?.message?.content;
+  if (typeof content === 'string') {
+    return content.trim();
+  }
+  if (Array.isArray(content)) {
+    return content
+      .map((part) =>
+        typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''
+      )
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
+async function callGeminiWithTimeout(apiKey, promptText, imageBlock, schema) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+
+  try {
+    const upstream = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: 'gemini-helium',
+          system_instruction: SYSTEM_INSTRUCTION,
+          input: imageBlock
+            ? [imageBlock, { type: 'text', text: promptText }]
+            : promptText,
+          store: false,
+          generation_config: {
+            thinking_level: 'low',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
+          },
+        }),
+      }
+    );
+
+    if (!upstream.ok) {
+      const errBody = await upstream.text();
+      const safeDetail = extractErrorDetail(errBody);
+      return {
+        ok: false,
+        status: upstream.status,
+        detail: safeDetail,
+        timedOut: false,
+      };
+    }
+
+    const payload = await upstream.json();
+    const rawJson = extractOutputText(payload);
+    if (!rawJson) {
+      return {
+        ok: false,
+        status: 502,
+        detail: 'Empty response received from Gemini model.',
+        timedOut: false,
+      };
+    }
+
+    const parsed = parseAiJson(rawJson);
+    return { ok: true, data: parsed, provider: 'gemini' };
+  } catch (err) {
+    const timedOut = err?.name === 'AbortError';
+    const message = timedOut
+      ? `Gemini request timed out after ${Math.round(GEMINI_TIMEOUT_MS / 1000)}s.`
+      : redactSecrets(err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      status: timedOut ? 504 : 502,
+      detail: message,
+      timedOut,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function callOpenRouter(apiKey, promptText, imageBlock, includeDebate, includeFloorPlan) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS);
+
+  const userContent = imageBlock
+    ? [
+        { type: 'text', text: promptText },
+        {
+          type: 'image_url',
+          image_url: {
+            url: `data:${imageBlock.mime_type};base64,${imageBlock.data}`,
+          },
+        },
+      ]
+    : promptText;
+
+  try {
+    const upstream = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://www.tsiarchitects.com',
+        'X-Title': 'Vaastu Omni AI',
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        models: [PRIMARY_OR_MODEL, FALLBACK_OR_MODEL],
+        messages: [
+          {
+            role: 'system',
+            content: buildOpenRouterSchemaPrompt(includeDebate, includeFloorPlan),
+          },
+          {
+            role: 'user',
+            content: userContent,
+          },
+        ],
+        response_format: { type: 'json_object' },
+      }),
+    });
+
+    if (!upstream.ok) {
+      const errBody = await upstream.text();
+      const safeDetail = extractErrorDetail(errBody);
+      return {
+        ok: false,
+        status: upstream.status,
+        detail: safeDetail,
+        timedOut: false,
+      };
+    }
+
+    const payload = await upstream.json();
+    const rawContent = extractOpenRouterContent(payload);
+    if (!rawContent) {
+      return {
+        ok: false,
+        status: 502,
+        detail: 'Empty response received from OpenRouter fallback.',
+        timedOut: false,
+      };
+    }
+
+    const parsed = parseAiJson(rawContent);
+    return { ok: true, data: parsed, provider: 'openrouter' };
+  } catch (err) {
+    const timedOut = err?.name === 'AbortError';
+    const message = timedOut
+      ? `OpenRouter fallback timed out after ${Math.round(OPENROUTER_TIMEOUT_MS / 1000)}s.`
+      : redactSecrets(err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      status: timedOut ? 504 : 502,
+      detail: message,
+      timedOut,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 function corsHeaders(request) {
   const origin = request.headers.get('Origin') || '';
   return {
@@ -333,11 +600,13 @@ export async function onRequestPost(context) {
   const headers = corsHeaders(context.request);
 
   try {
-    const apiKey = cleanApiKey(context.env?.GEMINI_API_KEY);
-    if (!apiKey) {
+    const geminiApiKey = cleanApiKey(context.env?.GEMINI_API_KEY);
+    const openRouterApiKey = cleanApiKey(context.env?.OPENROUTER_API_KEY);
+    if (!geminiApiKey && !openRouterApiKey) {
       return new Response(
         JSON.stringify({
-          error: 'GEMINI_API_KEY is not configured in Cloudflare Pages Environment Variables.',
+          error:
+            'Neither GEMINI_API_KEY nor OPENROUTER_API_KEY is configured in Cloudflare Pages Environment Variables.',
           code: 'KEY_MISSING',
         }),
         { status: 503, headers }
@@ -448,88 +717,92 @@ export async function onRequestPost(context) {
       .join('\n');
 
     const schema = buildResponseSchema(expertDebateMode, includeFloorPlan);
+    let aiResult = null;
+    let geminiError = null;
+    let openRouterError = null;
 
-    const upstream = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/interactions',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          model: 'gemini-helium',
-          system_instruction: SYSTEM_INSTRUCTION,
-          input: imageBlock
-            ? [imageBlock, { type: 'text', text: promptText }]
-            : promptText,
-          store: false,
-          generation_config: {
-            thinking_level: 'low',
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema,
-          },
-        }),
+    // 1. Primary Attempt — Google Gemini (env.GEMINI_API_KEY) with AbortController timeout
+    if (geminiApiKey) {
+      const geminiRes = await callGeminiWithTimeout(geminiApiKey, promptText, imageBlock, schema);
+      if (geminiRes.ok) {
+        aiResult = geminiRes;
+      } else {
+        geminiError = geminiRes;
+        console.warn(
+          'Gemini primary attempt failed; checking OpenRouter fallback:',
+          geminiRes.status,
+          geminiRes.detail
+        );
       }
-    );
+    }
 
-    if (!upstream.ok) {
-      const errBody = await upstream.text();
-      const detail = extractErrorDetail(errBody);
-      // Redact any accidental key fragment just in case
-      const safeDetail = detail.replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]');
-      console.error('Gemini API error:', upstream.status, safeDetail);
+    // 2. Automatic Fallback — OpenRouter (env.OPENROUTER_API_KEY)
+    if (!aiResult && openRouterApiKey) {
+      const orRes = await callOpenRouter(
+        openRouterApiKey,
+        promptText,
+        imageBlock,
+        expertDebateMode,
+        includeFloorPlan
+      );
+      if (orRes.ok) {
+        aiResult = orRes;
+      } else {
+        openRouterError = orRes;
+        console.error('OpenRouter fallback failed:', orRes.status, orRes.detail);
+      }
+    }
 
-      let userMessage;
+    if (!aiResult) {
+      const bothRateLimited =
+        (!geminiApiKey || geminiError?.status === 429) &&
+        (!openRouterApiKey || openRouterError?.status === 429);
+      const authOnlyFailure =
+        (geminiError?.status === 401 || geminiError?.status === 403) &&
+        (!openRouterApiKey || openRouterError?.status === 401 || openRouterError?.status === 403);
+
       let status = 502;
       let code = 'UPSTREAM_ERROR';
+      const parts = [];
 
-      if (upstream.status === 401 || upstream.status === 403) {
-        status = upstream.status;
-        code = 'KEY_INVALID';
-        userMessage = `Gemini API authentication failed (HTTP ${upstream.status}). Check that GEMINI_API_KEY is valid and has no HTTP-referrer restrictions blocking Cloudflare server requests.`;
-      } else if (upstream.status === 404) {
-        status = 502;
-        code = 'MODEL_NOT_FOUND';
-        userMessage = `Gemini endpoint or model not found (HTTP 404): ${safeDetail || 'Verify the model name and API version.'}`;
-      } else if (upstream.status === 429) {
+      if (geminiError) {
+        parts.push(`Gemini HTTP ${geminiError.status}${geminiError.detail ? `: ${geminiError.detail}` : ''}`);
+      }
+      if (openRouterError) {
+        parts.push(
+          `OpenRouter HTTP ${openRouterError.status}${openRouterError.detail ? `: ${openRouterError.detail}` : ''}`
+        );
+      }
+
+      if (bothRateLimited) {
         status = 429;
         code = 'QUOTA_EXCEEDED';
-        userMessage = `Gemini API rate limit or quota reached (HTTP 429): ${safeDetail || 'Please wait a minute or check billing/quota limits in Google AI Studio.'}`;
-      } else if (upstream.status === 400) {
-        status = 400;
-        code = 'BAD_REQUEST';
-        userMessage = `Gemini API rejected the request (HTTP 400): ${safeDetail || 'Please check the API key format and request payload.'}`;
-      } else {
-        userMessage = `Gemini API returned HTTP ${upstream.status}: ${safeDetail || 'Temporary upstream issue. Please retry.'}`;
+      } else if (authOnlyFailure) {
+        status = geminiError?.status || openRouterError?.status || 401;
+        code = 'KEY_INVALID';
+      } else if (geminiError?.timedOut && (!openRouterApiKey || openRouterError?.timedOut)) {
+        status = 504;
+        code = 'UPSTREAM_TIMEOUT';
       }
+
+      const summary =
+        parts.length > 0
+          ? `All configured AI providers failed (${parts.join(' | ')}). Please retry shortly.`
+          : 'Unable to complete spatial analysis right now. Please retry shortly.';
 
       return new Response(
         JSON.stringify({
-          error: userMessage,
+          error: summary,
           code,
-          upstreamStatus: upstream.status,
         }),
         { status, headers }
       );
     }
 
-    const payload = await upstream.json();
-    const rawJson = extractOutputText(payload);
-    if (!rawJson) {
-      return new Response(JSON.stringify({ error: 'Empty response received from Gemini model.' }), {
-        status: 502,
-        headers,
-      });
-    }
-
-    const parsed = JSON.parse(rawJson);
+    const parsed = aiResult.data;
     let creditsRemaining = null;
 
-    // Deduct 1 credit strictly after a successful Gemini response (skipped for admin bypass)
+    // Deduct 1 credit strictly once after a successful response from either provider (skipped for admin bypass)
     if (
       !creditCheck.adminBypass &&
       creditCheck.kvKey &&
@@ -551,8 +824,11 @@ export async function onRequestPost(context) {
     return new Response(
       JSON.stringify({
         data: parsed,
+        provider: aiResult.provider,
         adminBypass: Boolean(creditCheck.adminBypass),
+        isAdmin: Boolean(creditCheck.adminBypass),
         creditsRemaining,
+        remainingCredits: creditsRemaining,
       }),
       { status: 200, headers }
     );
