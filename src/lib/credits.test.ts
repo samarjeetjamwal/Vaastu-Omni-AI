@@ -12,7 +12,7 @@ import {
 
 test('credit constants match configured Razorpay pricing, link, admin, and KV namespace', () => {
   assert.equal(BUY_CREDITS_LABEL, 'Buy Credits (₹399 for 4 Queries)');
-  assert.equal(RAZORPAY_PAYMENT_URL, 'https://rzp.io/rzp/yI4WTkN');
+  assert.equal(RAZORPAY_PAYMENT_URL, 'https://u.payu.in/PAYUMN/SrR73cab3vfz');
   assert.equal(ADMIN_EMAIL, 'samarjeetjamwal@gmail.com');
   assert.equal(CREDITS_KV_NAMESPACE_ID, '72a7d3caa7384cfdbdec0ff8dad2f71a');
 });

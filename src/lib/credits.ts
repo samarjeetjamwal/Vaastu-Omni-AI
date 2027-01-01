@@ -1,4 +1,4 @@
-export const RAZORPAY_PAYMENT_URL = 'https://rzp.io/rzp/yI4WTkN';
+export const RAZORPAY_PAYMENT_URL = 'https://u.payu.in/PAYUMN/SrR73cab3vfz';
 export const BUY_CREDITS_LABEL = 'Buy Credits (₹399 for 4 Queries)';
 export const ADMIN_EMAIL = 'samarjeetjamwal@gmail.com';
 export const CREDITS_KV_NAMESPACE_ID = '72a7d3caa7384cfdbdec0ff8dad2f71a';

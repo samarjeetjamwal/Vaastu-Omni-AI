@@ -21,7 +21,7 @@ const OPENROUTER_TIMEOUT_MS = 25000;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_BASE64_LENGTH = 8 * 1024 * 1024; // ~6 MB decoded
 const ADMIN_EMAIL = 'samarjeetjamwal@gmail.com';
-const RAZORPAY_PAYMENT_URL = 'https://rzp.io/rzp/yI4WTkN';
+const RAZORPAY_PAYMENT_URL = 'https://u.payu.in/PAYUMN/SrR73cab3vfz';
 const BUY_CREDITS_LABEL = 'Buy Credits (₹399 for 4 Queries)';
 
 const SYSTEM_INSTRUCTION = `You are VAASTU OMNI: The Grandmaster Spatial Intelligence Engine—a world-renowned scholar of classical Vaastu Shastra, sacred geometry (Manasara, Mayamatam, Samarangana Sutradhara, Vishwakarma Prakash, Brihat Samhita), and a principal environmental architect versed in building physics, solar azimuth, thermal comfort, circadian lighting, acoustics, and biophilic psychology.
